@@ -125,8 +125,8 @@ jobs:
           API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
         if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && env.API_KEY_ID != '' && env.API_ISSUER_ID != '' && env.API_PRIVATE_KEY != ''
         run: |
-          CLEAN_KEY_ID=$(printf '%s' "$API_KEY_ID" | tr -d '\r\n ' | tr '[:lower:]' '[:upper:]')
-          CLEAN_ISSUER_ID=$(printf '%s' "$API_ISSUER_ID" | tr -d '\r\n ')
+          CLEAN_KEY_ID=$(printf '%s' "$API_KEY_ID" | tr -cd 'A-Za-z0-9' | tr '[:lower:]' '[:upper:]')
+          CLEAN_ISSUER_ID=$(printf '%s' "$API_ISSUER_ID" | tr -cd 'A-Za-z0-9-')
           mkdir -p "$HOME/.appstoreconnect/private_keys" ./private_keys
           KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${CLEAN_KEY_ID}.p8"
           if echo "$API_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
@@ -136,6 +136,7 @@ jobs:
           fi
           chmod 600 "$KEY_PATH"
           cp "$KEY_PATH" "./private_keys/AuthKey_${CLEAN_KEY_ID}.p8"
+          export API_PRIVATE_KEYS_DIR="$HOME/.appstoreconnect/private_keys"
           xcrun altool --upload-app \
             -f build/ios/ipa/*.ipa \
             --type ios \
