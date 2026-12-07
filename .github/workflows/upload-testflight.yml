@@ -35,10 +35,19 @@ jobs:
             exit 1
           fi
           echo "Uploading $IPA_FILE to TestFlight..."
-          mkdir -p ~/.appstoreconnect/private_keys
-          echo "$API_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${API_KEY_ID}.p8
+          CLEAN_KEY_ID=$(printf '%s' "$API_KEY_ID" | tr -d '\r\n ')
+          CLEAN_ISSUER_ID=$(printf '%s' "$API_ISSUER_ID" | tr -d '\r\n ')
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${CLEAN_KEY_ID}.p8"
+          if echo "$API_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$API_PRIVATE_KEY" | tr -d '\r' > "$KEY_PATH"
+          else
+            printf '%s' "$API_PRIVATE_KEY" | tr -d '\r\n ' | base64 -D > "$KEY_PATH"
+          fi
+          chmod 600 "$KEY_PATH"
+          ls -la "$HOME/.appstoreconnect/private_keys"
           xcrun altool --upload-app \
             -f "$IPA_FILE" \
             --type ios \
-            --apiKey "$API_KEY_ID" \
-            --apiIssuer "$API_ISSUER_ID"
+            --apiKey "$CLEAN_KEY_ID" \
+            --apiIssuer "$CLEAN_ISSUER_ID"
