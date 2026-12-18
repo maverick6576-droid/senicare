@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>SeniCare — Configuración Segura de Cobros</title>
+  <style>
+    :root {
+      --primary: #0E6B5E;
+      --primary-soft: #EBF7F4;
+      --blue-accent: #004A99;
+      --bg: #F7FAF9;
+      --card: #FFFFFF;
+      --text: #0F172A;
+      --muted: #475569;
+      --border: #E2E8F0;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 640px;
+      margin: 0 auto;
+      padding: 16px 14px 36px 14px;
+    }
+
+    .trust-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--primary-soft);
+      border: 1px solid #C8E7DF;
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      font-size: 13px;
+      line-height: 1.4;
+      color: #0B4F45;
+    }
+
+    .trust-strip svg {
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      color: var(--primary);
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 16px 14px;
+      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
+      min-height: 360px;
+    }
+
+    .loader {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 56px 20px;
+      text-align: center;
+      gap: 14px;
+    }
+
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid #D9EFEA;
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .loader-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .loader-sub {
+      font-size: 13px;
+      color: var(--muted);
+      max-width: 290px;
+      line-height: 1.45;
+    }
+
+    .error-box {
+      display: none;
+      text-align: center;
+      padding: 36px 18px;
+    }
+
+    .error-box h2 {
+      margin: 0 0 8px 0;
+      font-size: 18px;
+      color: var(--text);
+    }
+
+    .error-box p {
+      margin: 0 0 18px 0;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--primary);
+      color: #FFFFFF;
+      border: none;
+      border-radius: 14px;
+      padding: 13px 22px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      width: 100%;
+    }
+
+    #mount-target {
+      width: 100%;
+    }
+  </style>
+  <script src="https://connect-js.stripe.com/v1.0/connect.js" async></script>
+</head>
+<body>
+  <div class="container">
+    <div class="trust-strip">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+        <path d="M9 12l2 2 4-4"/>
+      </svg>
+      <div>
+        <strong>Conexión bancaria cifrada con Stripe.</strong> Tus datos viajan encriptados directamente a tu banco; SeniCare nunca guarda tus claves.
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="loader" class="loader">
+        <div class="spinner"></div>
+        <div class="loader-title">Preparando tu formulario seguro...</div>
+        <div class="loader-sub">Hemos pre-rellenado tus datos básicos para que solo tengas que confirmar tu IBAN e identidad.</div>
+      </div>
+
+      <div id="error-box" class="error-box">
+        <h2>No pudimos cargar el formulario</h2>
+        <p id="error-message">Comprueba tu conexión a internet o vuelve a intentarlo desde SeniCare.</p>
+        <button class="btn-primary" onclick="notifyHost('onboarding_error')">Volver a SeniCare</button>
+      </div>
+
+      <div id="mount-target"></div>
+    </div>
+  </div>
+
+  <script>
+    function notifyHost(eventName, detail) {
+      try {
+        if (window.SeniCareBridge && typeof window.SeniCareBridge.postMessage === "function") {
+          window.SeniCareBridge.postMessage(JSON.stringify({ event: eventName, detail: detail || "" }));
+          return;
+        }
+      } catch (e) {}
+      if (eventName === "onboarding_exit") {
+        window.location.href = "https://senicare-3342d.web.app/cobros-onboarding?done=1";
+      }
+    }
+
+    function showError(msg) {
+      document.getElementById("loader").style.display = "none";
+      document.getElementById("error-message").textContent = msg;
+      document.getElementById("error-box").style.display = "block";
+      notifyHost("onboarding_error", msg);
+    }
+
+    function parseHashParams() {
+      var hash = (window.location.hash || "").replace(/^#/, "");
+      var params = new URLSearchParams(hash);
+      return {
+        pk: params.get("pk") || "",
+        cs: params.get("cs") || "",
+        component: params.get("c") || "account-onboarding"
+      };
+    }
+
+    function mountStripeConnect() {
+      var cfg = parseHashParams();
+      if (!cfg.pk || !cfg.cs) {
+        showError("La sesión segura ha caducado. Vuelve a pulsar 'Configurar cobros' en SeniCare.");
+        return;
+      }
+
+      if (!window.StripeConnect || typeof window.StripeConnect.init !== "function") {
+        setTimeout(mountStripeConnect, 150);
+        return;
+      }
+
+      try {
+        var instance = window.StripeConnect.init({
+          publishableKey: cfg.pk,
+          fetchClientSecret: async function () {
+            return cfg.cs;
+          },
+          locale: "es-ES",
+          appearance: {
+            overlays: "dialog",
+            variables: {
+              fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif",
+              colorPrimary: "#0E6B5E",
+              colorBackground: "#FFFFFF",
+              colorText: "#0F172A",
+              colorSecondaryText: "#475569",
+              colorBorder: "#DCE5E3",
+              borderRadius: "14px",
+              buttonPrimaryColorBackground: "#0E6B5E",
+              buttonPrimaryColorText: "#FFFFFF",
+              buttonSecondaryColorBackground: "#EBF7F4",
+              buttonSecondaryColorText: "#0E6B5E",
+              formBackgroundColor: "#FFFFFF",
+              spacingUnit: "10px"
+            }
+          }
+        });
+
+        var componentName = cfg.component === "account-management"
+          ? "account-management"
+          : "account-onboarding";
+
+        var el = instance.create(componentName);
+        if (typeof el.setOnLoaderStart === "function") {
+          el.setOnLoaderStart(function () {
+            document.getElementById("loader").style.display = "none";
+          });
+        }
+        if (typeof el.setOnLoadError === "function") {
+          el.setOnLoadError(function (loadErr) {
+            showError((loadErr && loadErr.error && loadErr.error.message) || "Error al conectar con la pasarela segura.");
+          });
+        }
+        if (componentName === "account-onboarding" && typeof el.setOnExit === "function") {
+          el.setOnExit(function () {
+            notifyHost("onboarding_exit");
+          });
+        }
+        if (componentName === "account-onboarding" && typeof el.setCollectionOptions === "function") {
+          el.setCollectionOptions({
+            fields: "eventually_due",
+            futureRequirements: "include"
+          });
+        }
+
+        var target = document.getElementById("mount-target");
+        target.innerHTML = "";
+        target.appendChild(el);
+
+        // Hide loader fallback after 2.2s if loaderStart didn't fire
+        setTimeout(function () {
+          document.getElementById("loader").style.display = "none";
+        }, 2200);
+      } catch (err) {
+        showError("No pudimos inicializar la pasarela de cobros. Inténtalo de nuevo.");
+      }
+    }
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", mountStripeConnect);
+    } else {
+      mountStripeConnect();
+    }
+  </script>
+</body>
+</html>

@@ -132,9 +132,10 @@ class StripeService {
   static String _configuredMerchantId = defaultMerchantIdentifier;
   static bool _isConfigured = !kReleaseMode;
 
-  static bool get isTestMode => !kReleaseMode && _configuredPublishableKey.startsWith('pk_test_');
+  static bool get isTestMode => _configuredPublishableKey.startsWith('pk_test_');
   static bool get isLiveMode => _configuredPublishableKey.startsWith('pk_live_');
   static bool get isConfigured => _isConfigured;
+  static String get publishableKey => _configuredPublishableKey;
   static String get merchantIdentifier => _configuredMerchantId;
 
   static Future<void> init([String? publishableKey, String? merchantId]) async {
@@ -158,11 +159,17 @@ class StripeService {
       keyToUse = _defaultTestPublishableKey;
     }
 
-    if (kReleaseMode && !keyToUse.startsWith('pk_live_')) {
+    const bool requireLiveKey = bool.fromEnvironment(
+      'REQUIRE_LIVE_STRIPE_KEY',
+      defaultValue: false,
+    );
+    final bool hasValidPrefix =
+        keyToUse.startsWith('pk_live_') || keyToUse.startsWith('pk_test_');
+    if (!hasValidPrefix || (kReleaseMode && requireLiveKey && !keyToUse.startsWith('pk_live_'))) {
       _isConfigured = false;
       _configuredPublishableKey = '';
       throw StateError(
-        'Producción requiere STRIPE_PUBLISHABLE_KEY válida con prefijo pk_live_ (--dart-define=STRIPE_PUBLISHABLE_KEY=pk_live_...).',
+        'No se ha configurado una clave pública de Stripe válida. Inténtalo de nuevo más tarde.',
       );
     }
 
@@ -612,6 +619,34 @@ class StripeService {
     }
   }
 
+  static Future<Map<String, String>> createConnectAccountSession(
+    String accountId, {
+    String mode = 'onboarding',
+  }) async {
+    try {
+      final callable = FirebaseFunctions.instanceFor(region: 'europe-west1')
+          .httpsCallable('createConnectAccountSession');
+      final response = await callable.call({
+        'accountId': accountId,
+        'mode': mode,
+      });
+      final map = Map<String, dynamic>.from(response.data as Map);
+      final clientSecret = (map['clientSecret'] ?? '').toString().trim();
+      final component =
+          (map['component'] ?? 'account-onboarding').toString().trim();
+      if (clientSecret.isEmpty) {
+        throw StateError('No se recibió una sesión bancaria válida.');
+      }
+      return {
+        'clientSecret': clientSecret,
+        'component': component,
+      };
+    } catch (e) {
+      debugPrint('Error creando AccountSession de Stripe Connect: $e');
+      rethrow;
+    }
+  }
+
   static Future<void> launchOnboarding(
     String accountId, {
     String mode = 'onboarding',
@@ -627,7 +662,7 @@ class StripeService {
 
       if (!await launchUrl(
         Uri.parse(url),
-        mode: LaunchMode.externalApplication,
+        mode: LaunchMode.inAppBrowserView,
       )) {
         throw Exception('No se pudo abrir la URL: $url');
       }

@@ -22,7 +22,10 @@
       }
     ],
     "rewrites": [
+      { "source": "/privacy", "destination": "/privacy.html" },
+      { "source": "/terms", "destination": "/terms.html" },
       { "source": "/delete-account", "destination": "/delete-account.html" },
+      { "source": "/cobros-onboarding", "destination": "/cobros-onboarding.html" },
       { "source": "/reauth", "destination": "/index.html" },
       { "source": "/return", "destination": "/index.html" },
       { "source": "/tracking/**", "destination": "/index.html" },
@@ -48,7 +51,8 @@
         "*.local",
         "stripe_test.js",
         "verify_finances.js",
-        "stress_test.js"
+        "stress_test.js",
+        "seed_demo_accounts.js"
       ]
     }
   ]

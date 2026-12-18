@@ -268,6 +268,7 @@ const stripeState = {
     this.createdRefunds = [];
     this.createdTransfers = [];
     this.cancelledPaymentIntents = [];
+    this.nextTransferError = null;
     this.webhookSignatureValid = true;
     this.nextWebhookEvent = null;
     this._seq = 1;
@@ -365,12 +366,18 @@ const fakeStripeClient = {
   },
   transfers: {
     create: async (params, opts) => {
+      if (stripeState.nextTransferError) {
+        const err = stripeState.nextTransferError;
+        stripeState.nextTransferError = null;
+        throw err;
+      }
       const transfer = {
         id: `tr_test_${stripeState._seq++}`,
         amount: params.amount,
         destination: params.destination,
         transfer_group: params.transfer_group,
         source_transaction: params.source_transaction || null,
+        metadata: params.metadata || {},
       };
       stripeState.createdTransfers.push({ params, opts, transfer });
       return transfer;
@@ -1056,4 +1063,182 @@ test("autoReleaseEscrowCron — 24h dispute timeout subtracts prior earlyCheckOu
     "dispute_timeout_refund_bk_disp_partial"
   );
   assert.equal(fakeDb.readRaw("bookings/bk_disp_partial").escrowStatus, "refunded");
+});
+
+test("stripeWebhook — reconciles cumulative partial charge.refunded and settles transfer.created while ignoring tips", async () => {
+  fakeDb.reset();
+  stripeState.reset();
+
+  // Reproduce the exact 31.80€ cost + 0.95€ fee = 32.75€ charge with two 10.07€ partial refunds
+  fakeDb.seed("bookings/bk_partial_sync", {
+    id: "bk_partial_sync",
+    clientId: "fam_1",
+    caregiverId: "cg_1",
+    day: "2026-11-25",
+    slot: "10:00-12:00",
+    status: "completed",
+    escrowStatus: "held",
+    paymentStatus: "paid",
+    paymentIntentId: "pi_partial_sync",
+    transferGroup: "grp_partial_sync",
+    cost: 31.8,
+    clientFee: 0.95,
+    caregiverCommissionRate: 0.18,
+    caregiverCommissionAmount: 5.72,
+    caregiverPayout: 26.08,
+    totalPaid: 32.75,
+  });
+
+  // 1st partial refund: 10.07€ (1007 cents) -> remaining cost = 3180 - 1007 = 2173 cents (21.73€), payout = 17.82€
+  stripeState.nextWebhookEvent = {
+    id: "evt_ref_partial_1",
+    type: "charge.refunded",
+    data: {
+      object: {
+        id: "ch_partial_sync",
+        payment_intent: "pi_partial_sync",
+        amount: 3275,
+        amount_refunded: 1007,
+        refunded: false,
+      },
+    },
+  };
+  const r1 = createMockRes();
+  await backend.stripeWebhook(
+    { headers: { "stripe-signature": "valid_sig" }, rawBody: Buffer.from("{}") },
+    r1
+  );
+  assert.equal(r1.statusCode, 200);
+  let synced = fakeDb.readRaw("bookings/bk_partial_sync");
+  assert.equal(synced.originalCostCents, 3180);
+  assert.equal(synced.cost, 21.73);
+  assert.equal(synced.caregiverPayout, 17.82);
+  assert.equal(synced.escrowStatus, "held");
+
+  // 2nd cumulative partial refund: 20.14€ (2014 cents) -> remaining cost = 3180 - 2014 = 1166 cents (11.66€), payout = 9.56€
+  stripeState.nextWebhookEvent = {
+    id: "evt_ref_partial_2",
+    type: "charge.refunded",
+    data: {
+      object: {
+        id: "ch_partial_sync",
+        payment_intent: "pi_partial_sync",
+        amount: 3275,
+        amount_refunded: 2014,
+        refunded: false,
+      },
+    },
+  };
+  const r2 = createMockRes();
+  await backend.stripeWebhook(
+    { headers: { "stripe-signature": "valid_sig" }, rawBody: Buffer.from("{}") },
+    r2
+  );
+  assert.equal(r2.statusCode, 200);
+  synced = fakeDb.readRaw("bookings/bk_partial_sync");
+  assert.equal(synced.originalCostCents, 3180); // Never double-subtracted!
+  assert.equal(synced.cost, 11.66);
+  assert.equal(synced.caregiverPayout, 9.56);
+  assert.equal(synced.escrowStatus, "held");
+
+  // Tip transfer.created is ignored for booking escrow state
+  stripeState.nextWebhookEvent = {
+    id: "evt_tr_tip_1",
+    type: "transfer.created",
+    data: {
+      object: {
+        id: "tr_tip_500",
+        amount: 500,
+        transfer_group: "tip_bk_partial_sync_123",
+        metadata: { bookingId: "bk_partial_sync", type: "tip" },
+      },
+    },
+  };
+  const rTip = createMockRes();
+  await backend.stripeWebhook(
+    { headers: { "stripe-signature": "valid_sig" }, rawBody: Buffer.from("{}") },
+    rTip
+  );
+  assert.equal(fakeDb.readRaw("bookings/bk_partial_sync").escrowStatus, "held");
+  assert.equal(fakeDb.readRaw("bookings/bk_partial_sync").caregiverPayout, 9.56);
+
+  // Escrow release transfer.created settles booking to released_partial & syncs exact transferred amount
+  stripeState.nextWebhookEvent = {
+    id: "evt_tr_escrow_1",
+    type: "transfer.created",
+    data: {
+      object: {
+        id: "tr_escrow_956",
+        amount: 956,
+        transfer_group: "grp_partial_sync",
+        metadata: { bookingId: "bk_partial_sync", transferType: "escrow_release" },
+      },
+    },
+  };
+  const rTr = createMockRes();
+  await backend.stripeWebhook(
+    { headers: { "stripe-signature": "valid_sig" }, rawBody: Buffer.from("{}") },
+    rTr
+  );
+  assert.equal(rTr.statusCode, 200);
+  synced = fakeDb.readRaw("bookings/bk_partial_sync");
+  assert.equal(synced.escrowStatus, "released_partial");
+  assert.equal(synced.stripeTransferId, "tr_escrow_956");
+  assert.equal(synced.caregiverPayout, 9.56);
+});
+
+test("autoReleaseEscrowCron — catches Stripe balance_insufficient, marks payout_blocked, updates prorated payout, and alerts admin without infinite retry loop", async () => {
+  fakeDb.reset();
+  stripeState.reset();
+
+  stripeState.paymentIntents.set("pi_low_bal", {
+    id: "pi_low_bal",
+    status: "succeeded",
+    currency: "eur",
+    amount: 3150,
+    amount_received: 3150,
+    latest_charge: { id: "ch_low_bal", amount: 3150, amount_refunded: 0 },
+  });
+
+  fakeDb.seed("caregivers/cg_ready_bal", {
+    name: "Simu Ready",
+    stripeAccountId: "acct_simu",
+    isKycVerified: true,
+    transfersCapabilityStatus: "active",
+  });
+
+  const threeDaysAgo = new Date(Date.now() - 72 * 3600 * 1000);
+  const pastDay = formatYmdMadrid(threeDaysAgo);
+  const onTimeCheckIn = new Date(`${pastDay}T09:02:00Z`);
+
+  fakeDb.seed("bookings/bk_low_bal", {
+    id: "bk_low_bal",
+    clientId: "fam_1",
+    caregiverId: "cg_ready_bal",
+    day: pastDay,
+    slot: "10:00-12:00",
+    status: "completed",
+    escrowStatus: "held",
+    paymentStatus: "paid",
+    paymentIntentId: "pi_low_bal",
+    transferGroup: "grp_low_bal",
+    cost: 30,
+    caregiverCommissionRate: 0.18,
+    caregiverCommissionAmount: 5.4,
+    caregiverPayout: 24.6,
+    checkInTime: FakeTimestamp.fromDate(onTimeCheckIn),
+  });
+
+  const balErr = new Error("You have insufficient available funds in your Stripe account.");
+  balErr.code = "balance_insufficient";
+  stripeState.nextTransferError = balErr;
+
+  await backend.autoReleaseEscrowCron({});
+
+  const blockedBooking = fakeDb.readRaw("bookings/bk_low_bal");
+  assert.equal(blockedBooking.escrowStatus, "payout_blocked");
+  const alertDoc = fakeDb.readRaw("admin_alerts/payout_blocked_balance_bk_low_bal");
+  assert.ok(alertDoc);
+  assert.equal(alertDoc.type, "payout_blocked_platform_balance_insufficient");
+  assert.equal(alertDoc.payoutAmountCents, 2460);
 });

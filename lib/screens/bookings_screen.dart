@@ -1793,15 +1793,17 @@ class _BookingsScreenState extends State<BookingsScreen>
                   ),
                 ),
                 const SizedBox(height: 4),
-                Text(
-                  step['label'] as String,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: done ? FontWeight.w800 : FontWeight.w500,
-                    color: done ? AppTheme.darkSlate : AppTheme.slateMuted,
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    step['label'] as String,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: done ? FontWeight.w800 : FontWeight.w500,
+                      color: done ? AppTheme.darkSlate : AppTheme.slateMuted,
+                    ),
                   ),
                 ),
               ],

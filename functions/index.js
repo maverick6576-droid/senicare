@@ -8,7 +8,11 @@ const webhookSecret = defineSecret("STRIPE_WEBHOOK_SECRET");
 const MASTER_ADMIN_EMAIL = "maverick6576@gmail.com";
 const STANDARD_CLIENT_FEE_RATE = 0.05;
 const MIN_CLIENT_FEE_RATE = 0.01;
-const ENFORCE_APP_CHECK = process.env.DISABLE_APP_CHECK_ENFORCEMENT !== "true";
+// Modo Monitor por defecto hasta que Google Play App Signing (Play Integrity) y Apple App Attest
+// estén registrados en Firebase App Check y superen el 99% de tráfico verificado en producción.
+const ENFORCE_APP_CHECK =
+  process.env.ENABLE_APP_CHECK_ENFORCEMENT === "true" &&
+  process.env.DISABLE_APP_CHECK_ENFORCEMENT !== "true";
 
 admin.initializeApp();
 
@@ -528,7 +532,25 @@ exports.createConnectAccount = functions.region("europe-west1").runWith({ secret
     if (caregiverSnap.exists && caregiverSnap.data().stripeAccountId) {
       return { accountId: caregiverSnap.data().stripeAccountId, existing: true };
     }
-    const email = context.auth.token.email || "cuidador@senicare.app";
+    const caregiverData = caregiverSnap.exists ? caregiverSnap.data() || {} : {};
+    const userData = userSnap.data() || {};
+    const email = context.auth.token.email || userData.email || caregiverData.email || "cuidador@senicare.app";
+    const fullName = String(caregiverData.name || userData.name || "").trim();
+    const nameParts = fullName ? fullName.split(/\s+/) : [];
+    const firstName = nameParts.length > 0 ? nameParts[0] : "";
+    const lastName = nameParts.length > 1 ? nameParts.slice(1).join(" ") : "";
+    const rawPhone = String(caregiverData.phone || userData.phone || "").trim();
+    const normalizedPhone = rawPhone
+      ? (rawPhone.startsWith("+") ? rawPhone.replace(/[^\d+]/g, "") : `+34${rawPhone.replace(/\D/g, "")}`)
+      : "";
+
+    const individualPayload = { email };
+    if (firstName) individualPayload.first_name = firstName;
+    if (lastName) individualPayload.last_name = lastName;
+    if (normalizedPhone && normalizedPhone.length >= 10) {
+      individualPayload.phone = normalizedPhone;
+    }
+
     const account = await stripe.accounts.create(
       {
         type: "express",
@@ -536,6 +558,13 @@ exports.createConnectAccount = functions.region("europe-west1").runWith({ secret
         email: email,
         capabilities: { card_payments: { requested: true }, transfers: { requested: true } },
         business_type: "individual",
+        business_profile: {
+          mcc: "8398",
+          url: "https://senicare-3342d.web.app",
+          product_description:
+            "Servicios presenciales de acompañamiento y cuidado de personas mayores a domicilio a través de SeniCare.",
+        },
+        individual: individualPayload,
         metadata: { firebaseUid: uid },
       },
       { idempotencyKey: `connect_account_${uid}` }
@@ -588,6 +617,97 @@ exports.getStripeAccountLink = functions.region("europe-west1").runWith({ secret
     throw new functions.https.HttpsError("internal", "No se pudo generar el enlace de Stripe Connect.");
   }
 });
+
+exports.createConnectAccountSession = functions
+  .region("europe-west1")
+  .runWith({ secrets: [stripeSecret], enforceAppCheck: ENFORCE_APP_CHECK })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) {
+      throw new functions.https.HttpsError("unauthenticated", "Debe iniciar sesión.");
+    }
+    const uid = context.auth.uid;
+    const mode = typeof data?.mode === "string" ? data.mode.trim().toLowerCase() : "onboarding";
+
+    const db = admin.firestore();
+    const caregiverRef = db.collection("caregivers").doc(uid);
+    const caregiverSnap = await caregiverRef.get();
+    const ownedAccountId = caregiverSnap.exists
+      ? String(caregiverSnap.data()?.stripeAccountId || "").trim()
+      : "";
+    const requestedAccountId = typeof data?.accountId === "string" ? data.accountId.trim() : ownedAccountId;
+    const callerIsAdmin = await isAdminCaller(context);
+
+    if (!requestedAccountId) {
+      throw new functions.https.HttpsError("failed-precondition", "Primero debes inicializar tu cuenta de cobros.");
+    }
+    if (!callerIsAdmin && (!ownedAccountId || ownedAccountId !== requestedAccountId)) {
+      throw new functions.https.HttpsError("permission-denied", "No tienes permiso para acceder a esta cuenta Stripe Connect.");
+    }
+
+    const stripe = require("stripe")(stripeSecret.value());
+    try {
+      const account = await stripe.accounts.retrieve(requestedAccountId);
+      if (!callerIsAdmin && account?.metadata?.firebaseUid && account.metadata.firebaseUid !== uid) {
+        throw new functions.https.HttpsError("permission-denied", "No tienes permiso para acceder a esta cuenta Stripe Connect.");
+      }
+
+      // Pre-fill business_profile on existing accounts that were created before pre-fill existed
+      if (!account.business_profile?.url || !account.business_profile?.product_description) {
+        try {
+          await stripe.accounts.update(requestedAccountId, {
+            business_profile: {
+              mcc: account.business_profile?.mcc || "8398",
+              url: account.business_profile?.url || "https://senicare-3342d.web.app",
+              product_description:
+                account.business_profile?.product_description ||
+                "Servicios presenciales de acompañamiento y cuidado de personas mayores a domicilio a través de SeniCare.",
+            },
+          });
+        } catch (prefillErr) {
+          console.warn("No se pudo pre-rellenar business_profile en cuenta existente:", prefillErr.message);
+        }
+      }
+
+      const isReady = isStripeConnectAccountReady(account);
+      const useManagement = (mode === "dashboard" || mode === "management") && isReady;
+
+      const components = useManagement
+        ? {
+            account_management: {
+              enabled: true,
+              features: {
+                external_account_collection: true,
+              },
+            },
+          }
+        : {
+            account_onboarding: {
+              enabled: true,
+              features: {
+                external_account_collection: true,
+              },
+            },
+          };
+
+      const accountSession = await stripe.accountSessions.create({
+        account: requestedAccountId,
+        components,
+      });
+
+      return {
+        clientSecret: accountSession.client_secret,
+        accountId: requestedAccountId,
+        component: useManagement ? "account-management" : "account-onboarding",
+      };
+    } catch (error) {
+      if (error instanceof functions.https.HttpsError) throw error;
+      console.error("Error in createConnectAccountSession:", error);
+      throw new functions.https.HttpsError(
+        "internal",
+        "No se pudo iniciar la configuración bancaria embebida en este momento."
+      );
+    }
+  });
 
 exports.syncStripeKycStatus = functions.region("europe-west1").runWith({ secrets: [stripeSecret], enforceAppCheck: ENFORCE_APP_CHECK }).https.onCall(async (data, context) => {
   if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Debe iniciar sesión.");
@@ -1503,27 +1623,65 @@ async function reopenBookingSlots(caregiverId, day, slotRange) {
   }
 }
 
-async function createLinkedStripeTransfer(stripe, { amountInCents, destination, paymentIntentId, transferGroup, idempotencyKey }) {
+function isStripeInsufficientBalanceError(err) {
+  const code = err?.code || err?.raw?.code || "";
+  return code === "balance_insufficient";
+}
+
+async function createLinkedStripeTransfer(stripe, { amountInCents, destination, paymentIntentId, transferGroup, bookingId, transferType, idempotencyKey }) {
   let sourceTransaction = null;
+  let safeAmountCents = Math.round(amountInCents);
+  let wasCappedToChargeRemaining = false;
   if (paymentIntentId) {
     try {
-      const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
-      if (pi && pi.latest_charge) sourceTransaction = pi.latest_charge;
+      const pi = await stripe.paymentIntents.retrieve(paymentIntentId, {
+        expand: ["latest_charge"],
+      });
+      if (pi && pi.latest_charge) {
+        if (typeof pi.latest_charge === "string") {
+          sourceTransaction = pi.latest_charge;
+        } else if (typeof pi.latest_charge === "object" && pi.latest_charge.id) {
+          sourceTransaction = pi.latest_charge.id;
+          const chargeAmount = Number(pi.latest_charge.amount) || 0;
+          const chargeRefunded = Number(pi.latest_charge.amount_refunded) || 0;
+          const remainingOnCharge = Math.max(0, chargeAmount - chargeRefunded);
+          if (chargeAmount > 0 && remainingOnCharge < safeAmountCents) {
+            console.warn(
+              `Capping transfer for ${paymentIntentId} from ${safeAmountCents} to remaining charge balance ${remainingOnCharge}`
+            );
+            safeAmountCents = remainingOnCharge;
+            wasCappedToChargeRemaining = true;
+          }
+        }
+      }
     } catch (e) {
       console.warn("Could not retrieve latest_charge for transfer, using transfer_group fallback:", e.message);
     }
   }
+  if (safeAmountCents <= 0) {
+    return { id: null, skippedZeroRemaining: true, amount: 0 };
+  }
   const params = {
-    amount: Math.round(amountInCents),
+    amount: safeAmountCents,
     currency: "eur",
     destination: destination,
   };
   if (sourceTransaction) {
     params.source_transaction = sourceTransaction;
-  } else if (transferGroup) {
+  }
+  if (transferGroup) {
     params.transfer_group = transferGroup;
   }
-  const options = idempotencyKey ? { idempotencyKey } : undefined;
+  if (bookingId) {
+    params.metadata = {
+      bookingId: String(bookingId),
+      transferType: transferType || "escrow_release",
+    };
+  }
+  const effectiveKey = idempotencyKey
+    ? (wasCappedToChargeRemaining ? `${idempotencyKey}_cap_${safeAmountCents}` : idempotencyKey)
+    : undefined;
+  const options = effectiveKey ? { idempotencyKey: effectiveKey } : undefined;
   return await stripe.transfers.create(params, options);
 }
 
@@ -1945,20 +2103,56 @@ exports.releaseEscrowPayment = functions.region("europe-west1").runWith({ secret
       throw new functions.https.HttpsError("failed-precondition", "La cuenta de cobros del cuidador no está habilitada para transferencias. El pago ha quedado retenido de forma segura.");
     }
 
-    const transfer = await createLinkedStripeTransfer(stripe, {
-      amountInCents,
-      destination: connectCheck.accountId,
-      paymentIntentId: booking.paymentIntentId,
-      transferGroup: booking.transferGroup,
-      idempotencyKey: `release_${bookingId}`,
-    });
+    let transfer;
+    try {
+      transfer = await createLinkedStripeTransfer(stripe, {
+        amountInCents,
+        destination: connectCheck.accountId,
+        paymentIntentId: booking.paymentIntentId,
+        transferGroup: booking.transferGroup,
+        bookingId,
+        transferType: "escrow_release",
+        idempotencyKey: `release_${bookingId}`,
+      });
+    } catch (trErr) {
+      if (isStripeInsufficientBalanceError(trErr)) {
+        await bookingRef.update({
+          escrowStatus: "payout_blocked",
+          escrowLock: admin.firestore.FieldValue.delete(),
+        });
+        lockAcquired = false;
+        await db.collection("admin_alerts").doc(`payout_blocked_balance_${bookingId}`).set({
+          type: "payout_blocked_platform_balance_insufficient",
+          severity: "urgent",
+          bookingId,
+          caregiverId: booking.caregiverId || null,
+          clientId: booking.clientId || null,
+          payoutAmountCents: amountInCents,
+          reason: "Insufficient available balance in Stripe platform account (check Automatic Payouts / partial refunds).",
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "El saldo en custodia está pendiente de liquidación bancaria en Stripe. El pago ha quedado registrado y protegido para transferirse automáticamente."
+        );
+      }
+      throw trErr;
+    }
 
-    await bookingRef.update({
+    const finalReleasedUpdate = {
       escrowStatus: "released_manual",
       status: "completed",
       paymentStatus: "paid",
       escrowLock: admin.firestore.FieldValue.delete(),
-    });
+    };
+    if (transfer?.id) {
+      finalReleasedUpdate.stripeTransferId = transfer.id;
+    }
+    if (Number.isFinite(Number(transfer?.amount)) && Number(transfer.amount) > 0) {
+      finalReleasedUpdate.caregiverPayout = Number(transfer.amount) / 100;
+    }
+
+    await bookingRef.update(finalReleasedUpdate);
     lockAcquired = false;
 
     await Promise.all([
@@ -2465,15 +2659,42 @@ exports.autoReleaseEscrowCron = functions.region("europe-west1").runWith({ secre
             const connectCheck = await checkCaregiverConnectReadiness(stripe, caregiverDoc);
             let nextEscrowStatus = "released_partial";
 
+            let finalPayoutCents = newPayoutCents;
+            let transferId = null;
+
             if (newPayoutCents > 0) {
               if (connectCheck.ready && (b.paymentIntentId || b.transferGroup)) {
-                await createLinkedStripeTransfer(stripe, {
-                  amountInCents: newPayoutCents,
-                  destination: connectCheck.accountId,
-                  paymentIntentId: b.paymentIntentId,
-                  transferGroup: b.transferGroup,
-                  idempotencyKey: `late_checkin_transfer_${doc.id}`,
-                });
+                try {
+                  const tr = await createLinkedStripeTransfer(stripe, {
+                    amountInCents: newPayoutCents,
+                    destination: connectCheck.accountId,
+                    paymentIntentId: b.paymentIntentId,
+                    transferGroup: b.transferGroup,
+                    bookingId: doc.id,
+                    transferType: "escrow_release",
+                    idempotencyKey: `late_checkin_transfer_${doc.id}`,
+                  });
+                  if (tr?.id) transferId = tr.id;
+                  if (Number.isFinite(Number(tr?.amount)) && Number(tr.amount) >= 0) {
+                    finalPayoutCents = Number(tr.amount);
+                  }
+                } catch (trErr) {
+                  if (isStripeInsufficientBalanceError(trErr)) {
+                    nextEscrowStatus = "payout_blocked";
+                    await db.collection("admin_alerts").doc(`payout_blocked_balance_${doc.id}`).set({
+                      type: "payout_blocked_platform_balance_insufficient",
+                      severity: "urgent",
+                      bookingId: doc.id,
+                      caregiverId: b.caregiverId || null,
+                      clientId: b.clientId || null,
+                      payoutAmountCents: newPayoutCents,
+                      reason: "Insufficient available balance in Stripe platform account during autoReleaseEscrowCron (late check-in).",
+                      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    }, { merge: true });
+                  } else {
+                    throw trErr;
+                  }
+                }
               } else {
                 nextEscrowStatus = "payout_blocked";
                 await db.collection("admin_alerts").add({
@@ -2489,15 +2710,17 @@ exports.autoReleaseEscrowCron = functions.region("europe-west1").runWith({ secre
               }
             }
 
-            await doc.ref.update({
+            const lateUpdatePayload = {
               status: "completed",
               escrowStatus: nextEscrowStatus,
               paymentStatus: "paid",
-              caregiverPayout: newPayoutCents / 100,
+              caregiverPayout: finalPayoutCents / 100,
               caregiverCommissionAmount: newCommissionCents / 100,
               cost: newCostCents / 100,
               escrowLock: admin.firestore.FieldValue.delete(),
-            });
+            };
+            if (transferId) lateUpdatePayload.stripeTransferId = transferId;
+            await doc.ref.update(lateUpdatePayload);
             lockAcquired = false;
             if (nextEscrowStatus !== "payout_blocked") {
               await Promise.all([
@@ -2510,16 +2733,42 @@ exports.autoReleaseEscrowCron = functions.region("europe-west1").runWith({ secre
             const caregiverDoc = await db.collection("caregivers").doc(b.caregiverId).get();
             const connectCheck = await checkCaregiverConnectReadiness(stripe, caregiverDoc);
             let nextEscrowStatus = alreadyProratedByEarlyCheckOut ? "released_partial" : "released_auto";
+            let finalPayoutCents = payoutCents;
+            let transferId = null;
 
             if (payoutCents > 0) {
               if (connectCheck.ready && (b.paymentIntentId || b.transferGroup)) {
-                await createLinkedStripeTransfer(stripe, {
-                  amountInCents: payoutCents,
-                  destination: connectCheck.accountId,
-                  paymentIntentId: b.paymentIntentId,
-                  transferGroup: b.transferGroup,
-                  idempotencyKey: `auto_release_${doc.id}`,
-                });
+                try {
+                  const tr = await createLinkedStripeTransfer(stripe, {
+                    amountInCents: payoutCents,
+                    destination: connectCheck.accountId,
+                    paymentIntentId: b.paymentIntentId,
+                    transferGroup: b.transferGroup,
+                    bookingId: doc.id,
+                    transferType: "escrow_release",
+                    idempotencyKey: `auto_release_${doc.id}`,
+                  });
+                  if (tr?.id) transferId = tr.id;
+                  if (Number.isFinite(Number(tr?.amount)) && Number(tr.amount) >= 0) {
+                    finalPayoutCents = Number(tr.amount);
+                  }
+                } catch (trErr) {
+                  if (isStripeInsufficientBalanceError(trErr)) {
+                    nextEscrowStatus = "payout_blocked";
+                    await db.collection("admin_alerts").doc(`payout_blocked_balance_${doc.id}`).set({
+                      type: "payout_blocked_platform_balance_insufficient",
+                      severity: "urgent",
+                      bookingId: doc.id,
+                      caregiverId: b.caregiverId || null,
+                      clientId: b.clientId || null,
+                      payoutAmountCents: payoutCents,
+                      reason: "Insufficient available balance in Stripe platform account during autoReleaseEscrowCron.",
+                      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    }, { merge: true });
+                  } else {
+                    throw trErr;
+                  }
+                }
               } else {
                 nextEscrowStatus = "payout_blocked";
                 await db.collection("admin_alerts").add({
@@ -2535,12 +2784,15 @@ exports.autoReleaseEscrowCron = functions.region("europe-west1").runWith({ secre
               }
             }
 
-            await doc.ref.update({
+            const stdUpdatePayload = {
               status: "completed",
               escrowStatus: nextEscrowStatus,
               paymentStatus: "paid",
+              caregiverPayout: finalPayoutCents / 100,
               escrowLock: admin.firestore.FieldValue.delete(),
-            });
+            };
+            if (transferId) stdUpdatePayload.stripeTransferId = transferId;
+            await doc.ref.update(stdUpdatePayload);
             lockAcquired = false;
             if (nextEscrowStatus !== "payout_blocked") {
               await Promise.all([
@@ -4264,23 +4516,95 @@ exports.stripeWebhook = functions.region("europe-west1").runWith({ secrets: [str
         if (piId) {
           const snap = await db.collection("bookings").where("paymentIntentId", "==", piId).get();
           if (!snap.empty) {
-            const amountRefundedCents = Number(charge.amount_refunded) || 0;
-            const chargeAmountCents = Number(charge.amount) || 0;
+            const amountRefundedCents = Math.max(0, Math.round(Number(charge.amount_refunded) || 0));
+            const chargeAmountCents = Math.max(0, Math.round(Number(charge.amount) || 0));
+            const remainingGrossCents = Math.max(0, chargeAmountCents - amountRefundedCents);
             const isFullyRefunded = charge.refunded === true || (chargeAmountCents > 0 && amountRefundedCents >= chargeAmountCents);
+            const isSingleBooking = snap.docs.length === 1;
             const batch = db.batch();
             for (const doc of snap.docs) {
               const b = doc.data() || {};
+              const alreadySettledEscrow = ["released", "released_manual", "released_auto", "resolved_partial"].includes(b.escrowStatus);
+              const baseCostCents = Number.isFinite(Number(b.originalCostCents))
+                ? Math.round(Number(b.originalCostCents))
+                : Math.round((Number(b.cost) || 0) * 100);
+
               const updateData = {
                 refundedAmountCents: amountRefundedCents,
                 lastRefundSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
               };
-              if (isFullyRefunded && !["released", "released_manual", "released_auto", "resolved_partial"].includes(b.escrowStatus)) {
-                updateData.escrowStatus = "refunded";
-                updateData.paymentStatus = "refunded";
+
+              if (!alreadySettledEscrow) {
+                if (isFullyRefunded || remainingGrossCents === 0) {
+                  updateData.originalCostCents = baseCostCents;
+                  updateData.cost = 0;
+                  updateData.caregiverCommissionAmount = 0;
+                  updateData.caregiverPayout = 0;
+                  updateData.escrowStatus = "refunded";
+                  updateData.paymentStatus = "refunded";
+                } else if (amountRefundedCents > 0 && isSingleBooking) {
+                  const commRate = Number(b.caregiverCommissionRate) || 0.18;
+                  const reconciledCostCents = Math.min(
+                    remainingGrossCents,
+                    Math.max(0, baseCostCents - amountRefundedCents)
+                  );
+                  const reconciledCommissionCents = Math.round(reconciledCostCents * commRate);
+                  const reconciledPayoutCents = Math.max(0, reconciledCostCents - reconciledCommissionCents);
+
+                  updateData.originalCostCents = baseCostCents;
+                  updateData.cost = reconciledCostCents / 100;
+                  updateData.caregiverCommissionAmount = reconciledCommissionCents / 100;
+                  updateData.caregiverPayout = reconciledPayoutCents / 100;
+                  if (reconciledPayoutCents === 0) {
+                    updateData.escrowStatus = "refunded";
+                  }
+                }
               }
               batch.update(doc.ref, updateData);
             }
             await batch.commit();
+          }
+        }
+      } else if (event.type === "transfer.created") {
+        const transfer = event.data.object;
+        const transferGroup = String(transfer?.transfer_group || "").trim();
+        const isTipTransfer =
+          transfer?.metadata?.type === "tip" ||
+          transfer?.metadata?.transferType === "tip" ||
+          transferGroup.startsWith("tip_");
+
+        if (!isTipTransfer && transfer && transfer.id) {
+          const amountCents = Math.max(0, Math.round(Number(transfer.amount) || 0));
+          const metaBookingId = String(transfer?.metadata?.bookingId || "").trim();
+          let targetDoc = null;
+
+          if (metaBookingId) {
+            const directSnap = await db.collection("bookings").doc(metaBookingId).get();
+            if (directSnap.exists) targetDoc = directSnap;
+          } else if (transferGroup) {
+            const grpSnap = await db.collection("bookings").where("transferGroup", "==", transferGroup).get();
+            if (grpSnap.docs.length === 1) {
+              targetDoc = grpSnap.docs[0];
+            }
+          }
+
+          if (targetDoc) {
+            const b = targetDoc.data() || {};
+            const updatePayload = {
+              stripeTransferId: transfer.id,
+              transferredAmountCents: amountCents,
+              transferSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            if (amountCents > 0) {
+              updatePayload.caregiverPayout = amountCents / 100;
+            }
+            if (["held", "pending", "payout_blocked"].includes(b.escrowStatus)) {
+              const hadPartialRefund = Number(b.refundedAmountCents || b.earlyCheckOutRefundAmountCents || 0) > 0;
+              updatePayload.escrowStatus = hadPartialRefund ? "released_partial" : "released";
+              updatePayload.status = "completed";
+              updatePayload.paymentStatus = "paid";
+            }
+            await targetDoc.ref.update(updatePayload);
           }
         }
       } else if (event.type === "account.updated") {

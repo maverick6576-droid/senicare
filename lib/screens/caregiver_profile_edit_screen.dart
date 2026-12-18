@@ -17,6 +17,7 @@ import 'package:provider/provider.dart';
 import 'package:senicare/core/core.dart';
 import 'package:senicare/models/models.dart';
 import 'package:senicare/repositories/firebase/firestore_stats_repository.dart';
+import 'package:senicare/screens/caregiver_payout_onboarding_screen.dart';
 import 'package:senicare/screens/screens.dart';
 import 'package:senicare/widgets/address_form_widget.dart';
 import 'package:senicare/widgets/widgets.dart';
@@ -933,20 +934,24 @@ class _CaregiverProfileEditScreenState
     try {
       if (_profile!.stripeAccountId != null &&
           _profile!.stripeAccountId!.isNotEmpty) {
-        CustomSnackBar.show(
-          context,
-          message: 'Abriendo tu panel bancario en Stripe...',
-          type: SnackBarType.info,
+        final completed = await Navigator.of(context).push<bool>(
+          MaterialPageRoute(
+            builder: (_) => CaregiverPayoutOnboardingScreen(
+              accountId: _profile!.stripeAccountId!,
+              mode: _profile!.isKycVerified ? 'dashboard' : 'onboarding',
+              skipIntro: _profile!.isKycVerified,
+            ),
+          ),
         );
-        await StripeService.openBankAccountManagement(
-          _profile!.stripeAccountId!,
-        );
+        if (completed == true && mounted) {
+          await _handleSyncKyc();
+        }
         return;
       }
 
       CustomSnackBar.show(
         context,
-        message: 'Creando tu cuenta segura de cobros...',
+        message: 'Preparando tu configuración bancaria segura...',
         type: SnackBarType.info,
       );
       final accountId = await StripeService.createConnectAccount();
@@ -954,14 +959,25 @@ class _CaregiverProfileEditScreenState
       if (accountId == null || accountId.isEmpty) {
         CustomSnackBar.show(
           context,
-          message: 'No se pudo conectar con Stripe. Inténtalo de nuevo.',
+          message: 'No se pudo iniciar la configuración bancaria. Inténtalo de nuevo.',
           type: SnackBarType.error,
         );
         return;
       }
 
       await _loadProfile();
-      await StripeService.launchOnboarding(accountId);
+      if (!mounted) return;
+      final completed = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => CaregiverPayoutOnboardingScreen(
+            accountId: accountId,
+            mode: 'onboarding',
+          ),
+        ),
+      );
+      if (completed == true && mounted) {
+        await _handleSyncKyc();
+      }
     } catch (e) {
       if (mounted) {
         CustomSnackBar.show(

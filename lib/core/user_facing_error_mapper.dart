@@ -90,9 +90,30 @@ class UserFacingErrorMapper {
     required String fallback,
   }) {
     final msg = (e.message ?? '').trim();
+    const genericBackendMessages = {
+      'internal',
+      'unauthenticated',
+      'permission-denied',
+      'permission denied',
+      'not-found',
+      'not found',
+      'unavailable',
+      'deadline-exceeded',
+      'deadline exceeded',
+      'failed-precondition',
+      'failed precondition',
+      'resource-exhausted',
+      'resource exhausted',
+      'invalid-argument',
+      'invalid argument',
+      'aborted',
+      'already-exists',
+      'unimplemented',
+      'unknown',
+    };
     if (msg.isNotEmpty &&
         !_sensitiveInternalPattern.hasMatch(msg) &&
-        msg.toLowerCase() != 'internal' &&
+        !genericBackendMessages.contains(msg.toLowerCase()) &&
         msg.length <= 200) {
       return msg;
     }
